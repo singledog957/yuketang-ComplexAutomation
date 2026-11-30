@@ -14,10 +14,24 @@ const requests = [];
 const classroomId = "11";
 const videoId = "22";
 const route = { classroomId, leafId: videoId, type: "video" };
+const makeStorage = () => {
+  const data = new Map();
+  return {
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => data.set(key, String(value)),
+    removeItem: (key) => data.delete(key),
+  };
+};
+const directoryStorage = makeStorage();
 const scope = {
   Date: { now: () => now, parse: Date.parse },
   document: { cookie: "university_id=33" },
-  location: { href: "https://example.test/ai-workspace/lms-graph/11/video/22" },
+  location: new URL("https://example.test/ai-workspace/lms-graph/11/video/22"),
+  sessionStorage: makeStorage(),
+  localStorage: makeStorage(),
+  window: { opener: { sessionStorage: directoryStorage } },
+  unsafeWindow: {},
+  Event,
   AbortSignal,
   URL,
   URLSearchParams,
@@ -40,10 +54,16 @@ const scope = {
   },
 };
 vm.runInNewContext(source.replace(entry, `
-  Object.assign(globalThis, { VideoProgress, AiWorkspaceRunner, AiWorkspace, Player, StopGate, Utils });
+  Object.assign(globalThis, {
+    Config, FailGate, VideoProgress, AiWorkspaceRunner, AiWorkspace, Player,
+    StopGate, Utils, V2Runner, ProNewRunner,
+  });
 })();`), scope);
 
-const { VideoProgress, AiWorkspaceRunner, AiWorkspace, Player, StopGate, Utils } = scope;
+const {
+  Config, FailGate, VideoProgress, AiWorkspaceRunner, AiWorkspace, Player,
+  StopGate, Utils, V2Runner, ProNewRunner,
+} = scope;
 const logs = [];
 const log = (message) => logs.push(message);
 const reply = (rate, seconds = 0) => ({ code: 0, data: {
@@ -137,14 +157,113 @@ const panel = { log, resetStartButton() {} };
   setReplies([reply(1, 100)]);
   assert.equal(await runner.handleMedia(route), true);
 
-  let advanced = 0;
-  runner.handleMedia = async () => false;
-  runner.autoSelect = async () => { advanced++; };
+  let nextLeafClicks = 0;
+  let visitedLeaves = 0;
+  runner.handleMedia = async () => {
+    visitedLeaves++;
+    return false;
+  };
+  AiWorkspace.getAllScourse = () => [
+    { firstChild: { classList: { contains: () => nextLeafClicks === 0 } } },
+    { firstChild: {
+      classList: { contains: () => nextLeafClicks === 1 },
+      click: () => { nextLeafClicks++; },
+    } },
+  ];
   runner.getReturnUrl = () => "";
   await runner.run(false);
-  assert.equal(advanced, 0, "独立视频页未确认时停留本节");
+  assert.equal(nextLeafClicks, 1, "独立视频页未确认时应打开下一知识点");
+  assert.equal(visitedLeaves, 2);
+
+  const directory = new V2Runner(panel);
+  const firstKey = FailGate.key(directory.classroomId, 0, "首个视频");
+  scope.sessionStorage.setItem(Config.storageKeys.handoffKey, firstKey);
+  let returned = 0;
   runner.getReturnUrl = () => "https://example.test/v2/web/studentLog/11";
+  runner.returnToSource = async () => { returned++; };
   await runner.run(false);
-  assert.equal(advanced, 1, "交棒页未确认时返回课程目录复查");
+  assert.equal(returned, 1, "交棒页未确认时应返回目录");
+  assert.equal(FailGate.unconfirmed(firstKey), false, "目录应收到标记");
+  scope.sessionStorage = directoryStorage;
+  assert.equal(FailGate.unconfirmed(firstKey), true);
+  FailGate.reset(firstKey);
+  assert.equal(FailGate.bump(firstKey), -3, "重载或延迟计数不能覆盖该标记");
+
+  const opened = [];
+  const entry = (title) => ({
+    querySelector(selector) {
+      if (selector === ".tag") {
+        return { querySelector: () => ({ getAttribute: () => "#icon-shipin" }) };
+      }
+      if (selector === "h2") return { innerText: title };
+      if (selector === ".statistics-box .aside") return { innerText: "进行中" };
+      return null;
+    },
+    click() { opened.push(title); },
+  });
+  const listItem = (item) => ({
+    nodeType: 1,
+    querySelector: () => ({ querySelector: () => item }),
+  });
+  scope.document.querySelector = (selector) => selector === ".logs-list"
+    ? { childNodes: [listItem(entry("首个视频")), listItem(entry("下个视频"))] }
+    : null;
+  directory.autoSlide = async () => {};
+  await directory.run();
+  assert.deepEqual(opened, ["下个视频"], "目录重扫应打开下个视频");
+
+  const parentKey = FailGate.key(directory.classroomId, 0, "同一批次");
+  const firstSubKey = FailGate.key(directory.classroomId, "同一批次", 0, "首个子项");
+  const activities = [entry("首个子项"), entry("下个子项")];
+  const section = {
+    querySelector(selector) {
+      if (selector === "h2") return { innerText: "同一批次" };
+      return { querySelector: () => ({ querySelector: () => ({ click() {} }) }) };
+    },
+  };
+  const batch = {
+    querySelector: (selector) => selector === ".content-box"
+      ? { querySelector: () => section }
+      : { querySelectorAll: () => activities },
+  };
+  FailGate.markUnconfirmed(firstSubKey);
+  await directory.handleBatch(batch, parentKey);
+  assert.deepEqual(opened, ["下个视频", "下个子项"]);
+  FailGate.markUnconfirmed(FailGate.key(directory.classroomId, "同一批次", 1, "下个子项"));
+  assert.equal(await directory.handleBatch(batch, parentKey), true);
+  assert.equal(FailGate.unconfirmed(parentKey), true, "批次汇总应保留未确认状态");
+
+  runner.handleMedia = async () => {
+    StopGate.stopped = true;
+    return false;
+  };
+  await runner.run(false);
+  assert.equal(returned, 1, "手动终止后不能回目录续跑");
+  StopGate.stopped = false;
+
+  let nextLessonClicks = 0;
+  let observerCleaned = false;
+  scope.document.querySelector = (selector) => {
+    if (selector === ".header-bar") {
+      return { firstElementChild: {
+        innerText: "样例视频",
+        firstElementChild: { getAttribute: () => "shipin" },
+      } };
+    }
+    if (selector.endsWith("section.title")) {
+      return { lastElementChild: { innerText: nextLessonClicks ? "已完成" : "99%" } };
+    }
+    if (selector === "video") return media;
+    if (selector === ".btn-next" && !nextLessonClicks) {
+      return { dispatchEvent: (event) => {
+        if (event.type === "click") nextLessonClicks++;
+      } };
+    }
+    return null;
+  };
+  Player.observePause = () => () => { observerCleaned = true; };
+  await new ProNewRunner(panel).run();
+  assert.equal(nextLessonClicks, 1, "新版 Pro 未确认时应点下一节");
+  assert.equal(observerCleaned, true);
   console.log("video-progress-selftest: OK");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

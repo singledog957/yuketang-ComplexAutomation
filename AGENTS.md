@@ -172,9 +172,9 @@ V2 有意采用 DOM 进度驱动。不要加入持久化索引游标。
    - 课堂 / 课件概况（`handleClassroom` / `handleCourseware`）：仍是同页 iframe / 弹层内联处理（是否也会新开标签未实测确认，保留原路径）。
 6. `run()` 收到 `HANDOFF` 时**直接 return，不调用 `returnToList()` 也不重载目录**——重载会再次点击又开一个新标签（旧死循环根因）。
 7. 被交棒的新标签由 `AiWorkspaceRunner` 处理该知识点，`autoSelect()` 见 `returnUrl` 非空即 `returnToSource()`：用 `window.opener` 把目录标签导航回目录 URL，并 `window.close()` 自身。
-8. 目录被重载后 `boot()` 看到匹配 `pendingAutoStart`，从 `sessionStorage` 恢复面板日志，重启 `V2Runner.run()` 重扫——该项进度已在服务器端更新，跳过并推进下一项。
+8. 目录被重载后 `boot()` 从 `sessionStorage` 恢复面板日志，按 `pendingAutoStart` 重扫。目录略过已完成的条目和本标签页会话内已标记为未确认的条目，继续扫描后续知识点。
 
-`V2Runner.run()` 是单条目循环体，不是长期运行的内存遍历。一次 `run()` 只交棒一个内容条目（`HANDOFF`）或处理一个内联条目（课堂 / 课件），之后要么停下等新标签回目录重载、要么 `returnToList()` 重载目录，绝不继续处理第二个内容条目。进度之所以推进，是因为重载后服务器端 DOM 状态变了，而不是脚本记住了「下一个索引」。
+`V2Runner.run()` 每轮只交棒一个内容条目（`HANDOFF`）或处理一个内联条目（课堂 / 课件）。交棒后等新标签重载目录，内联处理后调用 `returnToList()`。重载后按目录 DOM 状态和本会话的 `FailGate` 记录重新选择条目。
 
 启动时向 `pendingAutoStart` 写入 `{classroomId, returnUrl}`，记录从哪里恢复，而不是从哪个条目恢复。TTL 4 小时（见 `Store.getPendingAutoStart`），目录每条目重载都会续约 `ts`；须大于单条目播放上界，否则长视频交棒后新标签拿不到 `returnUrl`。
 
@@ -227,13 +227,14 @@ V2 视频不再在目录文档内就地重放：交棒的新标签 `AiWorkspaceR
 
 - 存储 key：`ykt_fail_counts`
 - `key(...parts)` 构建稳定的 课堂/标题/索引 key。
-- `bump(key)` 仅在 handler 返回无进展后递增尝试次数。**负数不是计数而是哨兵**（`-1` 跳过 / `-2` 拒答），`bump` 遇到哨兵原样返回——否则 `-2 + 1 = -1` 会把「拒答」悄悄改写成「主动跳过」。
+- `bump(key)` 记录尝试次数，保留负数标记（`-1` 主动跳过、`-2` AI 拒答、`-3` 视频进度未确认）。
 - `exhausted(key)` 在 `maxAttempts` 次后跳过。
 - `skip(key)` 标记有意跳过（考试、未知类型、被禁用的作业）。
 - `skipped(key)` 检查有意跳过状态。
 - `markRefused(key)` / `refused(key)`：哨兵 `-2`，表示「AI 明确拒答，脚本无法完成该条目」。`V2Runner.run()` 与 `handleBatch()` 两处扫描都要处理它，且**提示只打一次**（`warnedRefused` / `markRefusedWarned`，存在 sessionStorage 的 `ykt_refused_warned` 里——目录每轮交棒都会整页导航回来、模块级 Set 会随 document 重建，只有落在 sessionStorage 才真的一次；`clear()` 一并清掉）。
 - 拒答项在顶层扫描里**只计入 `refusedSeen`，不计入 `skippedInPlace`**：`skippedInPlace > 0` 会触发「原地跳过→重载」，而拒答标记每轮都会再次命中该分支，计进去就是无限重载；标记也不降级成 `skip(-1)`，否则终结判定分不出「需人工处理」和「已完成」（`refusedSeen` 参与 `遍历结束…请手动检查` 那条日志）。
 - `markRefused(key)` 写的是 **opener** 那份（给交棒子标签用）；目录要标自己表里的 key（例如「批次里只剩拒答子项」）用 `markRefusedLocal(key)`。`handleBatch` 收尾时若本批有拒答子项，就把父批次 key 标成 `-2` 而不是 `skip(-1)`，顶层重扫时才会计入 `refusedSeen`——否则收尾会误报「课程已全部完成」。
+- `markUnconfirmed(key, true)` 由视频页把未确认状态回写给 V2 来源目录。同标签返回时使用本标签的 `sessionStorage`。目录重扫时略过带该标记的视频，批次收尾也保留待人工核对的状态。「清除失败记录」可清掉这些标记。
 - `markProgress(key)`：子标签确认本知识点做成了时清掉来源目录上的计数。目录侧只负责交棒、看不到内容页结果，若只在交棒时 `bump`，服务端回写慢的条目（作业实测第 3 轮才翻成已完成）会在做完之前就数满 `maxAttempts` 被跳过。
 - 「做成了」的判据必须严：`AiWorkspaceRunner.run()` 里 `progressed` 与 `ok` 分开——未知类型分支（`ok = true`）**不算进展**，否则目录会为它反复交棒、永远到不了 `maxAttempts`；`handleExercise` 也只在真遇到「已提交」或成功作答的题时才返回 true（`didWork && allSubmitted`），题号列表为空、题面读不到、`autoAI` 关闭这些「什么都没做」的路径一律返回 false。
 - `markRefused` / `markProgress` 都走内部 `_writeToOpener(key, value)`：写的是 `window.opener.sessionStorage`（子标签只有自己那份拷贝，写自己那份目录读不到），`value === null` 表示删键。整个读写都包在 try 里：拿不到 opener、跨源、窗口正在导航时返回 false，**绝不把异常抛给调用方**（它挂在 `autoSelect()` 之前，抛出去会让目录永久停等）。
@@ -278,9 +279,9 @@ V2 视频不再在目录文档内就地重放：交棒的新标签 `AiWorkspaceR
 
 V2 视频启动保留当前模式：`observePause` 在真实暂停信号到来时立即调用 `video.play()`，若仍暂停再点击大的 `.play-btn-tip` 风格 UI。不要用裸 `media.play()` 完全取代，因为站点播放器往往需要 UI 交互。这里的轮询保持低频；暂停恢复应以事件驱动优先。
 
-独立视频页由网页播放器上报观看进度。脚本借当前登录账号查询服务端记录，播放前跳过已完成视频，播放中检查完成率和已记录秒数，播放结束后最多再等 25 秒确认。V2 视频路由缺少课堂 ID 时，可从同源课程目录的来源地址读取。进度停滞、连续读取失败或缺少课堂映射时，本节保持未确认状态。V2 交棒页返回目录复查，直接打开的视频页停在本节。新版 Pro 以页面课程状态为准，确认后才点下一节。
+独立视频页由网页播放器上报观看进度。脚本借当前登录账号查询服务端记录，播放前跳过已完成视频，播放中检查完成率和已记录秒数，播放结束后最多再等 25 秒确认。V2 视频路由缺少课堂 ID 时，可从同源课程目录的来源地址读取。未确认完成时记录警告，直接打开的学习空间切到下一个知识点，V2 交棒页返回目录并继续扫描，新版 Pro 在状态检查结束后继续点下一节。
 
-相关的接口字段与完成判定已通过本地模拟。北航真实视频的进度写入、V2 目录回写及新版 Pro 状态刷新待实机验证。
+接口字段、完成判定和未确认后的推进已通过本地模拟。北航真实视频的进度写入、V2 目录回写及新版 Pro 跳转待实机验证。
 
 ai-workspace 视频（`AiWorkspaceRunner.handleMedia`）中，xt 播放器真正的播放/暂停控件是 `xt-playbutton.xt_video_player_play_btn`（控制条）或 `xt-bigbutton.xt_video_player_big_play_layer`（中央）。`.play-btn-tip` 只是提示，`.xt_video_player_common_icon` 是音量图标——都不是播放控件，`findPlayButton` 不得返回它们（它跳过带 `tip` class 的节点，且不再列出 `.play-btn-tip`/`xt_video_player_common_icon`）。播放器在暂停状态会回退裸 `video.play()`，所以恢复播放需要点击一次真正的播放按钮。`handleMedia` 保持 `startPlayback` 为 `{ allowClick: false }`（快速点击切换按钮会导致播放/暂停闪烁），由带保护、低频的 `observePause` 通过正确按钮点击开始/恢复。
 

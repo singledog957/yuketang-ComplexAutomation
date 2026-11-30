@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         雨课堂复合自动化
 // @namespace    https://github.com/nagelanping/yuketang-ComplexAutomation
-// @version      2.4.2
+// @version      2.4.3
 // @description  雨课堂视频/PPT自动浏览 + 作业与考试答题
 // @author       Optance(nagelanping), SingleDog
 // @license      GPL-3.0-only
@@ -437,7 +437,7 @@
     },
     bump(key) {
       const map = this._read();
-      // 负数是哨兵不是计数（-1 主动跳过 / -2 AI 拒答）。哨兵原样返回：
+      // 负数是哨兵不是计数（-1 主动跳过 / -2 AI 拒答 / -3 未确认完成）。哨兵原样返回：
       // -2 + 1 会变成 -1，把「拒答」改写成「主动跳过」。
       if (Number(map[key]) < 0) return Number(map[key]);
       map[key] = Number(map[key] || 0) + 1;
@@ -481,6 +481,16 @@
     refused(key) {
       return this._read()[key] === -2;
     },
+    markUnconfirmed(key, fromContent = false) {
+      if (!key) return;
+      if (fromContent && this._writeToOpener(key, -3)) return;
+      const map = this._read();
+      map[key] = -3;
+      this._write(map);
+    },
+    unconfirmed(key) {
+      return this._read()[key] === -3;
+    },
     // 主动跳过（考试/未知类型/功能关闭）：用哨兵值标记，与"失败耗尽"区分，扫描时静默略过、不告警
     skip(key) {
       const map = this._read();
@@ -492,10 +502,10 @@
     },
     // 「有进展 → 清零计数」不能顺手抹掉哨兵：批次收尾把父批次标成 -2（拒答）后返回 true，
     // run() 仍会走 reset 清零（只排除 -1），-2 被删，下一轮重扫又进同一个批次，
-    // 再标一次、再删一次，整页重载无限循环。哨兵是扫描判据，只能由 skip/markRefused 改。
+    // 再标一次、再删一次，整页重载无限循环。
     reset(key) {
       const map = this._read();
-      if (Number(map[key]) < 0) return; // -1 主动跳过 / -2 AI 拒答：原样保留（与 bump 一致）
+      if (Number(map[key]) < 0) return; // 保留负数哨兵（与 bump 一致）
       if (key in map) {
         delete map[key];
         this._write(map);
@@ -4592,7 +4602,7 @@
     // 然后交棒：不在本目录文档找媒体，也不重载目录。
     async openContentEntry(entry, failKey = "") {
       if (StopGate.isStopped()) return null; // 已终止：不再点目录条目、不再交棒（交棒会开新标签）
-      // 交棒前记下本次条目的 key：新标签会继承一份 sessionStorage 拷贝，遇到 AI 拒绝作答时用它回写本目录
+      // 交棒前记下本次条目的 key，供继承 sessionStorage 拷贝的新标签回写处理结果。
       if (failKey)
         sessionStorage.setItem(Config.storageKeys.handoffKey, failKey);
       entry.click();
@@ -4674,6 +4684,7 @@
       let skippedByLimit = 0;
       let skippedInPlace = 0;
       let refusedSeen = 0; // 本轮遇到几条「AI 拒答」，终结判定要用它，别报成「全部完成」
+      let unconfirmedSeen = 0;
       for (let i = 0; i < list.length; i++) {
         const course = list[i]
           ?.querySelector(".content-box")
@@ -4695,6 +4706,10 @@
         if (statusState === "completed") continue; // 顶层已完成（含整批完成）一律跳过
         const failKey = FailGate.key(this.classroomId, i, title);
         if (FailGate.skipped(failKey)) continue; // 主动跳过项（考试/未知/功能关闭），静默略过
+        if (FailGate.unconfirmed(failKey)) {
+          unconfirmedSeen++;
+          continue;
+        }
         // AI 拒答（子标签经 opener 回写哨兵 -2）：脚本答不完这份作业，重扫时跳过。
         // 标记保留、不降级成 skip(-1)：否则终结判定分不出「需人工处理」和「已完成」；
         // 也不计入 skippedInPlace：那会触发「原地跳过→重载」，拒答项每轮都会再命中，
@@ -4801,9 +4816,9 @@
           location.reload();
           throw new NavigationStop();
         }
-        if (skippedByLimit > 0 || refusedSeen > 0) {
+        if (skippedByLimit > 0 || refusedSeen > 0 || unconfirmedSeen > 0) {
           this.panel.log(
-            `遍历结束：${skippedByLimit} 项达到重试上限、${refusedSeen} 项 AI 拒绝作答未完成，请手动检查`,
+            `遍历结束：${skippedByLimit} 项达到重试上限、${refusedSeen} 项 AI 拒绝作答、${unconfirmedSeen} 个条目或批次的视频进度待确认，请手动检查`,
             "warning",
           );
           this.panel.resetStartButton("开始");
@@ -4935,6 +4950,7 @@
 
       // 只处理第一个未完成且未超限的子项，处理完整页重载后重新进入复查
       let refusedSubs = 0; // 本批次里有多少子项是「AI 拒答」，决定父批次标拒答还是主动跳过
+      let unconfirmedSubs = 0;
       for (let i = 0; i < activities.length; i++) {
         if (StopGate.isStopped()) return false; // 已终止：不再处理批次子项
         const item = activities[i];
@@ -4954,6 +4970,10 @@
         if (statusState === "completed") continue;
         const subKey = FailGate.key(this.classroomId, batchTitle, i, title);
         if (FailGate.skipped(subKey)) continue; // 主动跳过子项，静默
+        if (FailGate.unconfirmed(subKey)) {
+          unconfirmedSubs++;
+          continue;
+        }
         if (FailGate.refused(subKey)) {
           if (!FailGate.warnedRefused(subKey)) {
             FailGate.markRefusedWarned(subKey);
@@ -5012,12 +5032,10 @@
         continue;
       }
 
-      // 没有可处理子项：子项或已全部完成、或全部已跳过/超限。
-      // 标记批量顶层已跳过，避免 run() 再为这个推不动的批量浪费整页重载。
-      // 但如果跳过的原因里有「子项被 AI 拒答」，父批次要标成拒答而不是主动跳过：
-      // 顶层重扫时才会把它算进 refusedSeen，收尾日志才不会把「需人工处理」说成「课程已全部完成」。
+      // 批次已无可处理子项。将需要人工核对的状态带到顶层收尾日志，并跳过整批。
       if (parentFailKey) {
         if (refusedSubs > 0) FailGate.markRefusedLocal(parentFailKey);
+        else if (unconfirmedSubs > 0) FailGate.markUnconfirmed(parentFailKey);
         else FailGate.skip(parentFailKey);
       }
       this.panel.log(
@@ -5455,9 +5473,7 @@
             }
             if (StopGate.isStopped()) return;
             if (!confirmed) {
-              this.panel.log(`${className} 未确认平台已记完进度，停在本节`, "warning");
-              this.panel.resetStartButton("开始");
-              return;
+              this.panel.log(`${className}：平台尚未确认视频完成，继续遍历`, "warning");
             }
           } finally {
             stopObserve();
@@ -5475,7 +5491,8 @@
           this.panel.log(`已看过：${className}`);
           await Utils.sleep(2000);
         }
-        this.panel.log(`第 ${classCount} 集播放完毕`);
+        if (StopGate.isStopped()) return;
+        this.panel.log(`第 ${classCount} 集处理结束`);
         classCount++;
         Store.setProClassCount(classCount);
         const nextBtn = document.querySelector(".btn-next");
@@ -5487,7 +5504,7 @@
           nextBtn.dispatchEvent(new Event("click"));
         } else {
           Store.clearProClassCount();
-          this.panel.log("课程播放完毕");
+          this.panel.log("课程已遍历到最后一项");
           Store.clearPendingAutoStart();
           break;
         }
@@ -5553,6 +5570,7 @@
       }
       this.panel.log("本知识点处理结束，返回课程目录页继续匹配");
       await Utils.sleep(1200);
+      if (StopGate.isStopped()) return false;
       const sourceWindow = this.getSourceWindow();
       if (sourceWindow) {
         try {
@@ -5605,7 +5623,7 @@
 
     async handleNext(list, count) {
       if (count >= list.length) {
-        this.panel.log("课程刷完啦 🎉");
+        this.panel.log("课程已遍历到最后一个知识点");
         this.panel.resetStartButton("开始");
         Store.clearPendingAutoStart();
         return;
@@ -6247,6 +6265,7 @@
     }
 
     async run(preventScreenCheckSwitch = true) {
+      if (StopGate.isStopped()) return;
       // 防切屏只在外部首次启动时启用一次，避免逐项刷时重复注入
       if (preventScreenCheckSwitch) preventScreenCheck();
       const route =
@@ -6304,12 +6323,13 @@
           return;
         }
         if (VideoProgress.supports(route)) {
-          if (!this.getReturnUrl()) {
-            this.panel.log("平台尚未确认视频完成，已停在当前知识点", "warning");
-            this.panel.resetStartButton("开始");
-            return;
+          if (this.getReturnUrl()) {
+            FailGate.markUnconfirmed(
+              sessionStorage.getItem(Config.storageKeys.handoffKey),
+              true,
+            );
           }
-          this.panel.log("平台尚未确认视频完成，返回课程目录复查", "warning");
+          this.panel.log("平台尚未确认视频完成，继续遍历", "warning");
         } else {
           this.panel.log("当前项未能确认完成，仍继续下一项", "warning");
         }
