@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         雨课堂复合自动化
 // @namespace    https://github.com/nagelanping/yuketang-ComplexAutomation
-// @version      2.4.1
+// @version      2.4.2
 // @description  雨课堂视频/PPT自动浏览 + 作业与考试答题
 // @author       Optance(nagelanping), SingleDog
 // @license      GPL-3.0-only
@@ -1725,6 +1725,186 @@
   };
 
   // ---- 播放器工具 ----
+  // 平台的观看记录与播放器的本地时间独立，由播放器上报后再确认。
+  class VideoProgress {
+    static context = null;
+    static interval = 5000;
+    static maxUnchanged = 10;
+
+    static supports(route) {
+      return /^(video|shipin)$/i.test(route?.type || "");
+    }
+
+    static async read(path, schoolId = "") {
+      const response = await fetch(path, {
+        credentials: "same-origin",
+        redirect: "error",
+        cache: "no-store",
+        headers: schoolId ? { "university-id": schoolId } : undefined,
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!response.ok) {
+        const error = new Error(`视频进度请求失败（HTTP ${response.status}）`);
+        if (response.status === 429) {
+          const header = response.headers.get("Retry-After");
+          const delay = header == null ? 15000 : /^\d+$/.test(header)
+            ? Number(header) * 1000 : Date.parse(header) - Date.now();
+          error.retryAfter = Number.isFinite(delay) ? Math.max(0, delay) : 15000;
+        }
+        throw error;
+      }
+      const reply = await response.json();
+      if (!reply || typeof reply !== "object" || Array.isArray(reply) || reply.success === false) {
+        throw new Error("平台未返回有效的视频进度数据");
+      }
+      return reply;
+    }
+
+    static async readContext() {
+      const schoolId = String(
+        document.cookie.match(/(?:^|;\s*)university_id=(\d+)(?=;|$)/)?.[1] ||
+        (await this.read("/edu_admin/get_custom_university_info/?current=1")).data?.university_id || "",
+      );
+      if (!/^\d+$/.test(schoolId)) throw new Error("无法识别雨课堂学校 ID");
+      const [session, courses] = await Promise.all([
+        this.read("/edu_admin/check_user_session/", schoolId),
+        this.read(`/mooc-api/v1/lms/user/user-courses/?status=1&page=1&no_page=1&term=latest&uv_id=${schoolId}`, schoolId),
+      ]);
+      const userId = String((session.data || session).user_id ?? "");
+      if (!/^\d+$/.test(userId) || !Array.isArray(courses.data?.product_list)) {
+        throw new Error("无法读取已登录账号的课程列表");
+      }
+      return { schoolId, userId, courses: courses.data.product_list };
+    }
+
+    static async open(route, log) {
+      const { leafId } = route;
+      const classroomId = this.getClassroomId(route);
+      if (!/^\d+$/.test(classroomId) || !/^\d+$/.test(leafId)) {
+        throw new Error("当前视频页缺少课堂或视频 ID");
+      }
+      this.context ??= this.readContext().catch((error) => {
+        this.context = null;
+        throw error;
+      });
+      const { schoolId, userId, courses } = await this.context;
+      const courseId = String(courses.find((course) =>
+        String(course.classroom_id) === classroomId)?.course_id ?? "");
+      if (!/^\d+$/.test(courseId)) throw new Error("当前课堂未出现在账号课程列表中");
+      const params = new URLSearchParams({
+        cid: courseId, user_id: userId, classroom_id: classroomId,
+        video_type: "video", vtype: "rate", video_id: leafId,
+        snapshot: "1", term: "latest", uv_id: schoolId,
+      });
+      return new this(`/video-log/get_video_watch_progress/?${params}`, schoolId, leafId, log);
+    }
+
+    static getClassroomId(route) {
+      if (route.classroomId || !route.source?.startsWith("v2/web/") || !document.referrer) {
+        return route.classroomId;
+      }
+      const current = new URL(location.href);
+      const referrer = new URL(document.referrer, current);
+      if (referrer.origin !== current.origin) return "";
+      return referrer.pathname.match(/^\/v2\/web\/studentLog\/(\d+)(?:\/|$)/)?.[1] || "";
+    }
+
+    static parse(reply, videoId) {
+      if (reply.code != null && String(reply.code) !== "0") {
+        throw new Error("平台未确认本次视频进度查询");
+      }
+      const records = reply.data;
+      if (records && !Array.isArray(records) && typeof records === "object") {
+        if (String(reply.code) === "0" && !Object.keys(records).length) {
+          return { rate: 0, seconds: 0, completed: false };
+        }
+        const row = records[videoId];
+        if (row && typeof row === "object") {
+          const completed = [true, 1, "1"].includes(row.completed);
+          const rawRate = row.rate;
+          const rate = typeof rawRate === "number" ||
+            (typeof rawRate === "string" && rawRate.trim()) ? Number(rawRate) : NaN;
+          const duration = Number(row.watch_length);
+          const seconds = Number.isFinite(duration) ? Math.max(0, duration) : 0;
+          if (completed) return { rate: 1, seconds, completed: true };
+          if (Number.isFinite(rate) && rate >= 0 && rate <= 1) {
+            return { rate, seconds, completed: rate === 1 };
+          }
+        }
+      }
+      throw new Error("平台未返回当前视频的有效进度");
+    }
+
+    constructor(path, schoolId, videoId, log) {
+      this.path = path;
+      this.schoolId = schoolId;
+      this.videoId = videoId;
+      this.log = log;
+      this.best = null;
+      this.unchanged = 0;
+      this.retryAt = 0;
+    }
+
+    async sample() {
+      let reply;
+      try {
+        reply = await VideoProgress.read(this.path, this.schoolId);
+      } catch (error) {
+        if (Number.isFinite(error?.retryAfter)) {
+          this.retryAt = Date.now() + error.retryAfter;
+        }
+        throw error;
+      }
+      const record = VideoProgress.parse(reply, this.videoId);
+      const best = this.best;
+      if (!best || record.rate > best.rate || record.seconds > best.seconds || record.completed) {
+        this.best = { rate: Math.max(record.rate, best?.rate ?? 0),
+          seconds: Math.max(record.seconds, best?.seconds ?? 0) };
+        this.unchanged = 0;
+        const percent = Math.floor(record.rate * 100);
+        if (!best || percent !== Math.floor(best.rate * 100)) {
+          this.log(`平台学习进度：${percent}%`);
+        }
+      } else {
+        this.unchanged++;
+      }
+      return record.completed;
+    }
+
+    async waitUntilConfirmed(playerFinished, isCurrent, timeout) {
+      const deadline = Date.now() + timeout;
+      let nextCheck = 0;
+      let finishDeadline = 0;
+      let readFailures = 0;
+      while (Date.now() < (finishDeadline || deadline)) {
+        await PauseGate.wait();
+        if (StopGate.isStopped() || !isCurrent()) return false;
+        if (!finishDeadline && playerFinished()) {
+          finishDeadline = Date.now() + 25000;
+          nextCheck = 0;
+        }
+        if (Date.now() >= Math.max(nextCheck, this.retryAt)) {
+          try {
+            if (await this.sample()) return !StopGate.isStopped() && isCurrent();
+            readFailures = 0;
+          } catch (error) {
+            readFailures++;
+            this.log(`读取平台视频进度失败：${error?.message || error}`, "warning");
+            if (readFailures >= 3) return false;
+          }
+          if (!finishDeadline && this.unchanged >= VideoProgress.maxUnchanged) {
+            const percent = Math.floor(this.best.rate * 100);
+            this.log(`平台进度连续 ${this.unchanged} 次未增加，当前 ${percent}%（已记录 ${Math.floor(this.best.seconds)} 秒）`, "warning");
+            return false;
+          }
+          nextCheck = Date.now() + VideoProgress.interval;
+        }
+        await Utils.sleep(1000);
+      }
+      return false;
+    }
+  }
+
   const Player = {
     isNearEnd(media, threshold = 1) {
       if (!media) return false;
@@ -5230,6 +5410,7 @@
         )?.lastElementChild?.innerText || "";
       let classCount = Store.getProClassCount();
       while (true) {
+        if (StopGate.isStopped()) return;
         this.panel.log(`准备播放第 ${classCount} 集...`);
         await Utils.sleep(2000);
         const className =
@@ -5248,51 +5429,38 @@
           await Utils.sleep(2000);
         } else if (
           classType.includes("shipin") &&
-          !classStatus.includes("100%")
+          !Utils.isProgressDone(classStatus)
         ) {
           this.panel.log(`2s 后开始播放：${className}`);
           await Utils.sleep(2000);
-          let statusTimer;
-          let videoTimer;
+          const isDone = () => Utils.isProgressDone(readClassStatus());
+          await Utils.poll(() => Boolean(document.querySelector("video")) || isDone(), {
+            interval: 1000, timeout: 20000,
+          });
+          if (StopGate.isStopped()) return;
+          const video = document.querySelector("video");
+          let stopObserve = () => {};
           try {
-            statusTimer = setInterval(() => {
-              const status = readClassStatus();
-              if (Utils.isProgressDone(status)) {
-                this.panel.log(`${className} 播放完毕`);
-                clearInterval(statusTimer);
-                statusTimer = null;
-              }
-            }, 200);
-
-            const videoWaitStart = Date.now();
-            videoTimer = setInterval(() => {
-              const video = document.querySelector("video");
-              if (video) {
-                setTimeout(async () => {
-                  await Player.playFromStart(video);
-                  await Player.startPlayback(video);
-                  Player.applySpeed();
-                  Player.mute();
-                  Player.observePause(video);
-                }, 2000);
-                clearInterval(videoTimer);
-                videoTimer = null;
-              } else if (Date.now() - videoWaitStart > 20000) {
-                location.reload();
-              }
-            }, 5000);
-
-            await Utils.sleep(8000);
-            await Utils.poll(
-              () => {
-                const status = readClassStatus();
-                return Utils.isProgressDone(status);
-              },
-              { interval: 1000, timeout: await Utils.getDDL() },
-            );
+            let confirmed = isDone();
+            if (!confirmed && video) {
+              Player.prepareMedia(video);
+              await Player.startPlayback(video);
+              Player.applySpeed();
+              Player.mute(video);
+              stopObserve = Player.observePause(video, () =>
+                !StopGate.isStopped() && !PauseGate.paused && !isDone());
+              confirmed = await Utils.poll(isDone, {
+                interval: 1000, timeout: await Utils.getDDL(video),
+              });
+            }
+            if (StopGate.isStopped()) return;
+            if (!confirmed) {
+              this.panel.log(`${className} 未确认平台已记完进度，停在本节`, "warning");
+              this.panel.resetStartButton("开始");
+              return;
+            }
           } finally {
-            if (statusTimer) clearInterval(statusTimer);
-            if (videoTimer) clearInterval(videoTimer);
+            stopObserve();
           }
         } else if (classType.includes("zuoye")) {
           this.panel.log(`进入作业：${className}（暂无自动答题）`, "warning");
@@ -5349,12 +5517,14 @@
       const pending = Store.getPendingAutoStart();
       const route = AiWorkspace.getRoute();
       if (!pending || !route) return "";
+      const classroomId = VideoProgress.supports(route)
+        ? VideoProgress.getClassroomId(route) : route.classroomId;
       // 只要路由给得出课堂 id 就必须与 pending 对得上。V2 内容页这条分支以前跳过校验，
       // 于是别的课堂遗留的 pending 会把本标签导航去那个课堂的目录。
       if (
-        route.classroomId &&
+        classroomId &&
         pending.classroomId &&
-        pending.classroomId !== route.classroomId
+        pending.classroomId !== classroomId
       )
         return "";
       return pending.returnUrl || "";
@@ -5457,9 +5627,27 @@
       if (StopGate.isStopped()) return false; // 已终止：不再起播
       const title =
         AiWorkspace.getActiveLeafTitle() || `${route.type} ${route.leafId}`;
+      const expectsVideoProgress = VideoProgress.supports(route);
+      const startUrl = location.href.split("#")[0];
+      const isCurrent = () => startUrl === location.href.split("#")[0];
+      let progress = null;
+      if (expectsVideoProgress) {
+        try {
+          progress = await VideoProgress.open(route, (message, level) => this.panel.log(message, level));
+          if (!StopGate.isStopped() && isCurrent() && await progress.sample()) {
+            this.panel.log(`${title}：平台已记录完成，跳过播放`);
+            return !StopGate.isStopped() && isCurrent();
+          }
+        } catch (error) {
+          if (StopGate.isStopped() || !isCurrent()) return false;
+          this.panel.log(`暂未取得平台视频进度：${error?.message || error}`, "warning");
+        }
+      }
+      if (StopGate.isStopped() || !isCurrent()) return false;
       this.panel.log(`开始播放：${title}`);
       const ready = await Utils.poll(
         () => {
+          if (StopGate.isStopped() || !isCurrent()) return true;
           const media = AiWorkspace.getMedia();
           if (media) return true;
           for (const doc of AiWorkspace.getAccessibleDocuments()) {
@@ -5470,6 +5658,7 @@
         },
         { interval: 1000, timeout: 45000 },
       );
+      if (StopGate.isStopped() || !isCurrent()) return false;
       let media = AiWorkspace.getMedia();
       if (!ready || !media) {
         this.panel.log("未找到视频/音频元素，停止当前轮次", "warning");
@@ -5477,18 +5666,23 @@
       }
 
       const playbackState = { completed: false };
-      const shouldResume = () => !playbackState.completed;
+      const shouldResume = () =>
+        !playbackState.completed && !StopGate.isStopped() && !PauseGate.paused && isCurrent();
       let stopObserve = () => {};
       let stopKeepAlive = () => {};
 
-      // 确保从开头播放，避免中间段未刷到
       Player.prepareMedia(media);
-      await Player.playFromStart(media);
+      // 已有观看记录时沿用网页播放器的续播位置。
+      if (!progress?.best?.seconds && !progress?.best?.rate) await Player.playFromStart(media);
+      await PauseGate.wait();
+      if (StopGate.isStopped() || !isCurrent()) return false;
+      let startTime = Number(media.currentTime || 0);
       // 启动阶段不点按钮（避免对切换式播放键连点导致反复 play/pause 闪动），
       // 起播/恢复交给 observePause 的低频受控点击（命中真正的 xt-playbutton）
       const startedImmediately = await Player.startPlayback(media, 5, {
         allowClick: false,
       });
+      if (StopGate.isStopped() || !isCurrent()) return false;
       if (!startedImmediately) {
         this.panel.log("首次播放未确认启动，继续接管并重试", "warning");
       }
@@ -5505,11 +5699,14 @@
         `已接管播放器：${media.tagName.toLowerCase()}，目标倍速 ${Config.playbackRate}x，静音开启`,
       );
       try {
-        let startTime = 0;
         const started = await Utils.poll(
           () => {
+            if (StopGate.isStopped() || !isCurrent()) return true;
             const currentMedia = AiWorkspace.getMedia();
-            if (currentMedia) media = currentMedia;
+            if (currentMedia && currentMedia !== media) {
+              media = currentMedia;
+              startTime = Number(media.currentTime || 0);
+            }
             if (!media) return false;
             const currentTime = Number(media.currentTime || 0);
             return (
@@ -5521,11 +5718,24 @@
           },
           { interval: 500, timeout: 15000 },
         );
+        if (StopGate.isStopped() || !isCurrent()) return false;
         if (!started) {
           this.panel.log("未确认到视频实际开始播放，停止当前轮次", "warning");
           return false;
         }
         startTime = Number(media.currentTime || 0);
+
+        if (progress) {
+          const confirmed = await progress.waitUntilConfirmed(() => {
+            const currentMedia = AiWorkspace.getMedia() || media;
+            return currentMedia.ended || AiWorkspace.isPlayerDone(currentMedia, {
+              startTime, minPlayedDelta: 3,
+            });
+          }, isCurrent, await Utils.getDDL(media));
+          playbackState.completed = true;
+          if (confirmed) this.panel.log(`${title}：平台已记录完成`);
+          return confirmed;
+        }
 
         let resolveEnded;
         const endedPromise = new Promise((resolve) => {
@@ -5569,7 +5779,7 @@
       }
 
       this.panel.log(`${title} 播放完成`);
-      return true;
+      return !expectsVideoProgress;
     }
 
     async askAIForExercise(questionRoot, questionType) {
@@ -6089,7 +6299,20 @@
         );
       }
       if (!ok) {
-        this.panel.log("当前项未能确认完成，仍继续下一项", "warning");
+        if (StopGate.isStopped()) {
+          this.panel.resetStartButton("开始");
+          return;
+        }
+        if (VideoProgress.supports(route)) {
+          if (!this.getReturnUrl()) {
+            this.panel.log("平台尚未确认视频完成，已停在当前知识点", "warning");
+            this.panel.resetStartButton("开始");
+            return;
+          }
+          this.panel.log("平台尚未确认视频完成，返回课程目录复查", "warning");
+        } else {
+          this.panel.log("当前项未能确认完成，仍继续下一项", "warning");
+        }
       }
       await this.autoSelect();
     }

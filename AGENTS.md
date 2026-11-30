@@ -83,6 +83,8 @@ userscript 以 IIFE 形式在 `*.yuketang.cn` 和 `examination.xuetangx.com/exam
   `const Config|const Utils|const Store|const FailGate|const PauseGate|const StopGate|const Player|const AiWorkspace|const Solver|const QuestionBanks|const Decipherer`
 - 路由 runner：
   `class V2Runner|class ProOldRunner|class ProNewRunner|class AiWorkspaceRunner|class ExamRunner`
+- 视频进度与完成确认：
+  `class VideoProgress|handleMedia|waitUntilConfirmed`、`node scripts/video-progress-selftest.cjs`
 - 考试入口与模型同步：
   `getExamId|class ExamRunner|shareAIConfWithExam|watchAIConfForExam`
 - ai-workspace 叶子遍历：
@@ -275,6 +277,10 @@ V2 视频不再在目录文档内就地重放：交棒的新标签 `AiWorkspaceR
 - 结束/进度等待
 
 V2 视频启动保留当前模式：`observePause` 在真实暂停信号到来时立即调用 `video.play()`，若仍暂停再点击大的 `.play-btn-tip` 风格 UI。不要用裸 `media.play()` 完全取代，因为站点播放器往往需要 UI 交互。这里的轮询保持低频；暂停恢复应以事件驱动优先。
+
+独立视频页由网页播放器上报观看进度。脚本借当前登录账号查询服务端记录，播放前跳过已完成视频，播放中检查完成率和已记录秒数，播放结束后最多再等 25 秒确认。V2 视频路由缺少课堂 ID 时，可从同源课程目录的来源地址读取。进度停滞、连续读取失败或缺少课堂映射时，本节保持未确认状态。V2 交棒页返回目录复查，直接打开的视频页停在本节。新版 Pro 以页面课程状态为准，确认后才点下一节。
+
+相关的接口字段与完成判定已通过本地模拟。北航真实视频的进度写入、V2 目录回写及新版 Pro 状态刷新待实机验证。
 
 ai-workspace 视频（`AiWorkspaceRunner.handleMedia`）中，xt 播放器真正的播放/暂停控件是 `xt-playbutton.xt_video_player_play_btn`（控制条）或 `xt-bigbutton.xt_video_player_big_play_layer`（中央）。`.play-btn-tip` 只是提示，`.xt_video_player_common_icon` 是音量图标——都不是播放控件，`findPlayButton` 不得返回它们（它跳过带 `tip` class 的节点，且不再列出 `.play-btn-tip`/`xt_video_player_common_icon`）。播放器在暂停状态会回退裸 `video.play()`，所以恢复播放需要点击一次真正的播放按钮。`handleMedia` 保持 `startPlayback` 为 `{ allowClick: false }`（快速点击切换按钮会导致播放/暂停闪烁），由带保护、低频的 `observePause` 通过正确按钮点击开始/恢复。
 
