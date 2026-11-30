@@ -1,14 +1,18 @@
 // ==UserScript==
 // @name         雨课堂复合自动化
 // @namespace    https://github.com/nagelanping/yuketang-ComplexAutomation
-// @version      2.3.2
-// @description  雨课堂视频/PPT自动浏览 + 题库优先、AI 兜底答题
+// @version      2.4.1
+// @description  雨课堂视频/PPT自动浏览 + 作业与考试答题
 // @author       Optance(nagelanping), SingleDog
 // @license      GPL-3.0-only
 // @match        *://*.yuketang.cn/*
+// @match        https://examination.xuetangx.com/exam/*
 // @run-at       document-start
 // @icon         http://yuketang.cn/favicon.ico
 // @grant        GM_info
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_addValueChangeListener
 // @grant        unsafeWindow
 // @grant        GM_xmlhttpRequest
 // @connect      *
@@ -48,6 +52,14 @@
       panelLogs: "ykt_panel_logs",
     },
   };
+
+  function getExamId(url = location) {
+    if (url.protocol !== "https:" ||
+        !["examination.xuetangx.com", "changjiang-exam.yuketang.cn"].includes(url.hostname)) {
+      return "";
+    }
+    return url.pathname.match(/^\/exam\/(\d+)\/?$/)?.[1] || "";
+  }
 
   // 暂停闸门：所有 Runner 主循环都经由 Utils.sleep 推进，
   // 暂停时让 sleep 在计时结束后继续挂起，直到恢复，从而统一暂停整条自动化流程。
@@ -277,10 +289,21 @@
   };
 
   // ---- 存储工具 ----
+  let examAIConf;
   const Store = {
+    isAIConfigured(conf) {
+      const key = typeof conf?.key === "string" ? conf.key.trim() : "";
+      return Boolean(key) && !/^sk-x+$/i.test(key);
+    },
+    readSharedAIConf() {
+      if (typeof GM_getValue !== "function") return null;
+      const saved = GM_getValue(Config.storageKeys.ai, null);
+      return typeof saved === "string" ? Utils.safeJSONParse(saved, null) : saved;
+    },
     getAIConf() {
-      const raw = localStorage.getItem(Config.storageKeys.ai);
-      const saved = Utils.safeJSONParse(raw, {}) || {};
+      const saved = (getExamId()
+        ? (examAIConf === undefined ? this.readSharedAIConf() : examAIConf)
+        : Utils.safeJSONParse(localStorage.getItem(Config.storageKeys.ai), null)) || {};
       const apiFormat = ["auto", "openai-chat", "openai-responses"].includes(
         saved.apiFormat,
       )
@@ -293,7 +316,7 @@
         : "auto";
       const conf = {
         url: saved.url ?? "https://api.openai.com/v1/chat/completions",
-        key: saved.key ?? "sk-xxxxxxx",
+        key: typeof saved.key === "string" ? saved.key.trim() : "sk-xxxxxxx",
         model: saved.model ?? "gpt-4o-mini",
         apiFormat, // auto、openai-chat 或 openai-responses
         authMethod, // auto、bearer、x-api-key 或 api-key
@@ -305,6 +328,24 @@
     },
     setAIConf(conf) {
       localStorage.setItem(Config.storageKeys.ai, JSON.stringify(conf));
+      if (typeof GM_setValue !== "function") return false;
+      GM_setValue(Config.storageKeys.ai, conf);
+      return true;
+    },
+    shareAIConfWithExam() {
+      if (typeof GM_getValue !== "function" || typeof GM_setValue !== "function" ||
+          this.isAIConfigured(this.readSharedAIConf())) return false;
+      const saved = Utils.safeJSONParse(localStorage.getItem(Config.storageKeys.ai), null);
+      if (!this.isAIConfigured(saved)) return false;
+      GM_setValue(Config.storageKeys.ai, saved);
+      return true;
+    },
+    watchAIConfForExam(onChange) {
+      if (typeof GM_addValueChangeListener !== "function") return;
+      GM_addValueChangeListener(Config.storageKeys.ai, (_key, _previous, value) => {
+        examAIConf = typeof value === "string" ? Utils.safeJSONParse(value, null) : value ?? null;
+        onChange(this.isAIConfigured(examAIConf));
+      });
     },
     getProClassCount() {
       const value = localStorage.getItem(Config.storageKeys.proClassCount);
@@ -503,7 +544,7 @@
   };
 
   // ---- UI 面板 ----
-  function createPanel() {
+  function createPanel({ examPage = false } = {}) {
     const iframe = document.createElement("iframe");
     iframe.style.position = "fixed";
     iframe.style.top = "48px";
@@ -1105,6 +1146,7 @@
       stream: true,
     };
     const loadAIConf = () => {
+      if (examPage) return;
       const saved = Store.getAIConf();
       ui.aiUrlInput.value = saved.url || defaultAI.url;
       ui.aiKeyInput.value = saved.key || defaultAI.key;
@@ -1124,7 +1166,14 @@
     };
     loadAIConf();
     loadFeatureConf();
+    if (examPage) {
+      ui.btnSetting.hidden = true;
+      ui.btnClear.hidden = true;
+      ui.btnStart.textContent = "开始答题";
+      ui.info.innerHTML = "<li>请先在考试页手动开考，再点击「开始答题」。题库未命中时使用在雨课堂配置的模型，答完后由你交卷。</li>";
+    }
     ui.btnSetting.onclick = () => {
+      if (examPage) return;
       loadAIConf();
       loadFeatureConf();
       ui.settings.style.display = "block";
@@ -1133,6 +1182,7 @@
       ui.settings.style.display = "none";
     };
     ui.saveSettings.onclick = () => {
+      if (examPage) return;
       const conf = {
         url: ui.aiUrlInput.value.trim(),
         key: ui.aiKeyInput.value.trim(),
@@ -1146,14 +1196,21 @@
           parseInt(ui.aiMaxTokensInput.value.trim() || "0", 10) || 0,
         ),
       };
-      Store.setAIConf(conf);
+      let shared = false;
+      try {
+        shared = Store.setAIConf(conf);
+      } catch (_) {
+        log("保存模型配置失败，请检查油猴脚本是否允许存储设置", "warning");
+        return;
+      }
       const featureConf = {
         autoAI: ui.featureAutoAI.checked,
         textFirstWritten: ui.featureTextFirstWritten.checked,
       };
       Store.setFeatureConf(featureConf);
       ui.settings.style.display = "none";
-      log("模型配置已保存");
+      if (shared) log("模型配置已保存并同步到考试页");
+      else log("模型配置已保存，油猴共享存储不可用", "warning");
     };
 
     ui.btnClear.onclick = () => {
@@ -3140,7 +3197,7 @@
           reject("没有可发送的内容");
           return;
         }
-        if (!API_KEY || API_KEY.includes("sk-xxxx")) {
+        if (!Store.isAIConfigured(saved)) {
           const msg = "请在 [模型设置] 中填写有效的 API Key";
           panel.log(msg, "warning");
           reject(msg);
@@ -4031,8 +4088,7 @@
       const container = Solver.getOptionContainer(questionRoot);
       if (!container) return null;
       const question = Solver.getWrittenQuestionText(questionRoot, questionType, container);
-      const stem = this.stemKey(question.text);
-      if (!stem || question.hasVisual) return null;
+      if (question.hasVisual) return null;
       const optionText = Solver.getOptionElements(container).map((element) => {
         const label = element.querySelector(".el-radio__label, .el-checkbox__label") || element;
         return Solver.getWrittenQuestionText(label, questionType);
@@ -4043,12 +4099,19 @@
       const truthValues = labels.map((label) => this.truthValue(label));
       const type = questionType === "choice" && truthValues.length === 2 &&
         truthValues.includes("对") && truthValues.includes("错") ? "truefalse" : questionType;
+      return this.matchText([bank], question.text, labels, type);
+    },
+
+    matchText(banks, text, labels, type, { exact = false } = {}) {
+      const stem = this.stemKey(text);
+      if (!stem) return null;
+      const truthValues = labels.map((label) => this.truthValue(label));
       const choices = type === "truefalse" ? truthValues : labels.map((label) => this.normalize(label));
       if (choices.some((value) => !value) || new Set(choices).size !== choices.length) return null;
 
       const keywords = this.keywordKey(stem);
-      const matches = bank.questions.filter((row) => row.type === type &&
-        (row.stem === stem || (keywords.length >= 8 && row.keywords === keywords)) &&
+      const matches = banks.flatMap((bank) => bank.questions).filter((row) => row.type === type &&
+        (row.stem === stem || (!exact && keywords.length >= 8 && row.keywords === keywords)) &&
         row.choices.length === choices.length && row.choices.every((value) => choices.includes(value)),
       );
       const answerSets = new Set(matches.map((row) => row.answers
@@ -4061,6 +4124,245 @@
       ) };
     },
   };
+
+  class ExamRunner {
+    constructor(panel, examId) {
+      this.panel = panel;
+      this.examId = examId;
+    }
+
+    async request(action) {
+      const path = `/exam_room/${action}?exam_id=${this.examId}`;
+      const response = await fetch(path, {
+        credentials: "same-origin",
+        redirect: "error",
+        cache: "no-store",
+        headers: { "x-client": "web", xtbz: "cloud" },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (response.status === 401 || response.status === 403) {
+        throw new Error("考试会话已失效，请从雨课堂重新进入");
+      }
+      if (!response.ok) throw new Error(`${action} 请求失败（HTTP ${response.status}）`);
+      const reply = await response.json();
+      if ([401, 10011].includes(Number(reply?.errcode))) {
+        throw new Error("考试会话已失效，请从雨课堂重新进入");
+      }
+      if (!reply || (reply.errcode == null ? reply.success !== true : String(reply.errcode) !== "0")) {
+        throw new Error(`${action} 未被平台确认`);
+      }
+      return reply.data;
+    }
+
+    async getStatus() {
+      const cover = await this.request("cover");
+      const status = cover?.result?.status ?? (await this.request("entry_info"))?.status;
+      if (!/^\d+$/.test(String(status))) throw new Error("无法确认当前考试状态");
+      return Number(status);
+    }
+
+    async readSaved() {
+      const data = await this.request("cache_results");
+      if (!Array.isArray(data?.results)) throw new Error("无法核对已保存的考试答案");
+      return new Map(data.results.filter((item) => item?.problem_id != null &&
+        ExamRunner.selection(item.result).length)
+        .map((item) => [String(item.problem_id), item.result]));
+    }
+
+    static selection(value) {
+      return (Array.isArray(value) ? value : [value])
+        .filter((key) => key != null && key !== "")
+        .map(String).sort();
+    }
+
+    static readText(element) {
+      if (!element || element.querySelector(
+        "img, svg, math, iframe, video, audio, table, .xuetangx-com-encrypted-font",
+      ) || element.closest(".xuetangx-com-encrypted-font")) return "";
+      if (document.fonts && Array.from(document.fonts).some((font) =>
+        font.family.replace(/['"]/g, "") === "exam-data-decrypt-font" && font.status === "loaded",
+      ) && getComputedStyle(element).fontFamily.includes("exam-data-decrypt-font")) return "";
+      const text = element.textContent.trim();
+      return /\p{Co}/u.test(text) ? "" : text;
+    }
+
+    static readQuestion(row) {
+      const text = this.readText(row.querySelector("h4.exam-font"));
+      if (!text || /投票|polling/i.test(row.querySelector(".item-type")?.textContent || "")) return null;
+      const list = row.querySelector(".list-unstyled-checkbox, .list-unstyled-radio");
+      if (!list) return null;
+      const type = list.classList.contains("list-unstyled-checkbox") ? "multiple"
+        : list.classList.contains("list-inline") ? "truefalse" : "choice";
+      const inputs = [...list.querySelectorAll(type === "multiple"
+        ? "input[type=checkbox]" : "input[type=radio]")];
+      const keys = inputs.map((input) => input.value);
+      if (keys.length < 2 || keys.length > OPTION_LETTERS.length ||
+          keys.some((key) => !key) || new Set(keys).size !== keys.length) return null;
+      if (type === "truefalse") {
+        if (keys.length !== 2) return null;
+        const values = keys.map((key) => QuestionBanks.truthValue(key));
+        return values.includes("对") && values.includes("错")
+          ? { type, text, labels: values, keys, inputs }
+          : null;
+      }
+      const labels = [...list.querySelectorAll(".radioText, .checkboxText")]
+        .map((element) => this.readText(element));
+      return labels.length === keys.length && labels.every(Boolean)
+        ? { type, text, labels, keys, inputs }
+        : null;
+    }
+
+    static toResult(question, answers) {
+      if (!Array.isArray(answers) || !answers.length ||
+          answers.some((answer) => typeof answer !== "string" || !answer.trim())) return null;
+      if (question.type === "truefalse") {
+        const index = question.labels.indexOf(QuestionBanks.truthValue(answers[0]));
+        return answers.length === 1 && index >= 0 ? question.keys[index] : null;
+      }
+      const indices = answers.map((answer) => /^[A-Z]$/i.test(answer.trim())
+        ? OPTION_LETTERS.indexOf(answer.trim().toUpperCase()) : -1);
+      if (indices.some((index) => index < 0 || index >= question.keys.length) ||
+          new Set(indices).size !== indices.length) return null;
+      const keys = indices.map((index) => question.keys[index]);
+      if (question.type === "multiple") return keys;
+      return keys.length === 1 ? keys[0] : null;
+    }
+
+    async getAnswer(question, banks, course) {
+      const match = QuestionBanks.matchText(
+        banks, question.text, question.labels, question.type, { exact: !course },
+      );
+      if (match) return { answers: match.answers, source: "题库" };
+      if (!Store.isAIConfigured(Store.getAIConf())) return null;
+      const systemPrompt = '根据题干和选项作答，只返回 JSON {"type":"题型","answers":["A"]}。原样输出用户给出的题型。单选、多选返回选项字母，判断题返回“对”或“错”。无法确定时返回 {"type":"refuse"}。';
+      const choices = question.type === "truefalse"
+        ? question.labels.join(" / ")
+        : question.labels.map((label, i) => `${OPTION_LETTERS[i]}. ${label}`).join("\n");
+      const raw = await Solver.askAI(null, {
+        systemPrompt,
+        userText: [`题型：${question.type}`, question.text, choices].filter(Boolean).join("\n"),
+      });
+      const json = String(raw ?? "").trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/gi, "");
+      const answer = Utils.safeJSONParse(json, null);
+      return answer?.type === question.type ? { answers: answer.answers, source: "AI" } : null;
+    }
+
+    async selectOptions(row, question, result) {
+      const keys = ExamRunner.selection(result);
+      const inputs = question.inputs.filter((input) => keys.includes(input.value));
+      const selected = [];
+      const before = await this.readSaved();
+      const getSaveIcon = () => {
+        const icon = row.querySelector(".item-type .status.success use");
+        return icon?.getAttribute("xlink:href") || icon?.getAttribute("href");
+      };
+      let problemId;
+      for (const input of inputs) {
+        await PauseGate.wait();
+        if (StopGate.isStopped() || getExamId() !== this.examId) return false;
+        if (!input.isConnected || input.disabled || input.checked ||
+            row.querySelector(".item-type .status.fail") || getSaveIcon() === "#icon--jiazaiwubaidi" ||
+            question.inputs.some((other) => other.checked !== selected.includes(other.value))) {
+          throw new Error("选项状态已变化，请核对答题卡");
+        }
+        input.click();
+        selected.push(input.value);
+        const expected = JSON.stringify([...selected].sort());
+        const deadline = Date.now() + 6000;
+        let confirmed = false;
+        do {
+          await Utils.sleep(400);
+          if (StopGate.isStopped() || getExamId() !== this.examId) return false;
+          if (row.querySelector(".item-type .status.fail")) {
+            throw new Error("考试页面显示保存失败");
+          }
+          const saved = await this.readSaved();
+          if (problemId == null) {
+            const added = [...saved].filter(([id, value]) =>
+              !before.has(id) && JSON.stringify(ExamRunner.selection(value)) === expected);
+            if (added.length === 1) problemId = added[0][0];
+          }
+          confirmed = getSaveIcon() === "#icon--yijiaojuan" && problemId != null &&
+            JSON.stringify(ExamRunner.selection(saved.get(problemId))) === expected;
+        } while (!confirmed && Date.now() < deadline);
+        if (!confirmed) throw new Error("平台未确认保存，请核对答题卡");
+      }
+      return true;
+    }
+
+    async run() {
+      try {
+        if (navigator.locks) {
+          await navigator.locks.request(`ykt-exam-${this.examId}`, { ifAvailable: true }, (lock) => {
+            if (lock) return this.answerPaper();
+            this.panel.log("此考试已在另一个标签页处理", "warning");
+          });
+        } else {
+          await this.answerPaper();
+        }
+      } catch (err) {
+        if (!StopGate.isStopped()) this.panel.log(`考试处理已停止：${err?.message || err}`, "error");
+      } finally {
+        this.panel.resetStartButton("开始答题");
+      }
+    }
+
+    async answerPaper() {
+      const status = await this.getStatus();
+      if (status !== 1) {
+        this.panel.log(status === 0 ? "请先手动开始考试" : "当前考试未处于作答状态", "warning");
+        return;
+      }
+      const getRows = () => [...document.querySelectorAll(".exam-answer .exam-main--content .subject-item")];
+      if (!await Utils.poll(() => getRows().length > 0, { timeout: 12000 })) {
+        if (!StopGate.isStopped()) throw new Error("考试页面题目尚未加载");
+        return;
+      }
+      const rows = getRows();
+      const course = QuestionBanks.readCourse(document, location.search);
+      const banks = (course ? [course] : QuestionBanks.courses).map((name) => QuestionBanks.load(name)).filter(Boolean);
+      if (!Store.isAIConfigured(Store.getAIConf())) {
+        this.panel.log("考试页尚未收到模型配置。请在原来配置模型的雨课堂页面加载新版脚本", "warning");
+      }
+      let savedCount = 0;
+      const remaining = [];
+
+      for (const [index, row] of rows.entries()) {
+        await PauseGate.wait();
+        if (StopGate.isStopped() || getExamId() !== this.examId) return;
+        const question = ExamRunner.readQuestion(row);
+        if (question?.inputs.some((input) => input.checked)) continue;
+        let answer;
+        try {
+          if (question) answer = await this.getAnswer(question, banks, course);
+        } catch (err) {
+          if (StopGate.isStopped()) return;
+          this.panel.log(`第 ${index + 1} 题获取答案失败：${err?.message || err}`, "warning");
+        }
+        const result = answer ? ExamRunner.toResult(question, answer.answers) : null;
+        if (result === null) {
+          remaining.push(index + 1);
+          continue;
+        }
+        await PauseGate.wait();
+        if (StopGate.isStopped() || getExamId() !== this.examId) return;
+        if (await this.getStatus() !== 1) throw new Error("考试已离开作答状态");
+        if (question.inputs.some((input) => input.checked)) continue;
+        try {
+          if (!await this.selectOptions(row, question, result)) return;
+        } catch (err) {
+          throw new Error(`第 ${index + 1} 题：${err?.message || err}`);
+        }
+        savedCount++;
+        this.panel.log(`第 ${index + 1} 题已保存（${answer.source}）`);
+        await Utils.sleep(350);
+      }
+      if (remaining.length) {
+        this.panel.log(`请检查尚需手动作答的题目：${remaining.join("、")}`, "warning");
+      }
+      this.panel.log(`本轮确认保存 ${savedCount} 题，请核对答题卡后手动交卷`);
+    }
+  }
 
   // ---- v2 逻辑 ----
   // PPT 页码指示器选择器（resolveSlides 与 playPPTByNavigation 共用）
@@ -5809,6 +6111,11 @@
   }
 
   function start() {
+    const examId = getExamId();
+    if (examId) {
+      runRoute(new ExamRunner(panel, examId));
+      return;
+    }
     const classroomId = Utils.getCurrentClassroomId();
     const returnUrl = location.pathname.includes("/v2/web/studentLog/")
       ? location.href
@@ -5860,7 +6167,10 @@
 
   // ---- 启动 ----
   async function boot() {
+    const examPage = Boolean(getExamId());
+    if (location.hostname === "examination.xuetangx.com" && !examPage) return;
     if (Utils.inIframe()) {
+      if (examPage) return;
       // 题目跑在 iframe（v2/web/iframe-exercise）里，反混淆必须在 iframe 内也执行
       Decipherer.start();
       return;
@@ -5874,10 +6184,22 @@
       // 跨源或窗口已关，忽略
     }
     try {
-      panel = createPanel();
+      panel = createPanel({ examPage });
       panel.log(`yuketang-ComplexAutomation v${Config.version} 已加载`);
-      Decipherer.start();
       panel.setStartHandler(start);
+      if (examPage) {
+        if (Store.isAIConfigured(Store.getAIConf())) panel.log("已读取雨课堂模型配置");
+        Store.watchAIConfForExam((configured) => {
+          if (configured) panel.log("已同步雨课堂模型配置，可点击「开始答题」");
+        });
+        return;
+      }
+      try {
+        if (Store.shareAIConfWithExam()) panel.log("已有模型配置已同步到考试页");
+      } catch (_) {
+        panel.log("无法同步考试使用的模型设置", "warning");
+      }
+      Decipherer.start();
       const pendingAutoStart = Store.getPendingAutoStart();
       const currentClassroomId = Utils.getCurrentClassroomId();
       // 课堂 id 两边都取得到就必须一致：别的课堂遗留的 pending 会让本页自己逐叶推进，

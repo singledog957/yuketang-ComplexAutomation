@@ -29,7 +29,7 @@
 - 讨论区回复的 prompt 源（无需查看）：`Prompt/Discussion.md`（正文在 `<AI讨论区Prompt> … </AI讨论区Prompt>` 之间，与脚本内 `Solver.buildForumPrompt()` 逐行一致，由同一个自测检查）
 - 仅作参考的代码：`ref/`
 
-userscript 以 IIFE 形式在 `*.yuketang.cn` 页面以 `@run-at document-start` 运行。
+userscript 以 IIFE 形式在 `*.yuketang.cn` 和 `examination.xuetangx.com/exam/*` 页面以 `@run-at document-start` 运行。
 无构建系统、包管理器、测试框架或生成产物。
 开发方式就是直接编辑 `.user.js` 文件，并在浏览器 userscript 管理器中验证。
 
@@ -82,7 +82,9 @@ userscript 以 IIFE 形式在 `*.yuketang.cn` 页面以 `@run-at document-start`
 - 核心单例：
   `const Config|const Utils|const Store|const FailGate|const PauseGate|const StopGate|const Player|const AiWorkspace|const Solver|const QuestionBanks|const Decipherer`
 - 路由 runner：
-  `class V2Runner|class ProOldRunner|class ProNewRunner|class AiWorkspaceRunner`
+  `class V2Runner|class ProOldRunner|class ProNewRunner|class AiWorkspaceRunner|class ExamRunner`
+- 考试入口与模型同步：
+  `getExamId|class ExamRunner|shareAIConfWithExam|watchAIConfForExam`
 - ai-workspace 叶子遍历：
   `autoSelect|handleNext|getAllScourse|_lastAdvanceIndex|nav-item-leaf-box`
 - V2 遍历与返回行为：
@@ -239,6 +241,14 @@ V2 视频不再在目录文档内就地重放：交棒的新标签 `AiWorkspaceR
 `node scripts/failgate-selftest.cjs` 覆盖计数 / 跳过哨兵 / 拒答哨兵 / 进展清零 / 无 opener 静默 / 拒答提示跨重载去重 / 目录侧拒答标记 / **reset 不抹哨兵**八项（用桩模拟「目录那份 + 子标签拷贝」两个 sessionStorage）。
 
 有意使用 sessionStorage 语义：关闭标签即清空。不要用 FailGate 跨会话记忆课程进度。
+
+## 考试执行模型
+
+- 从考试页手动启动面板。先读取考试状态，只有进行中的考试才处理题目。开考和交卷由用户在网页上操作。
+- 考试页按题干、题型和选项匹配内置题库，题库未命中时使用已配置的模型。支持纯文本单选、多选和判断题。已有选择的题目直接跳过。
+- 通过页面原有控件选择答案，同时核对页面保存状态和平台暂存记录。保存无法确认时停止本轮。
+- 课程页的 `ykt_ai_conf` 保存在原域名的 localStorage，并同步到同名的油猴脚本存储供考试页读取。旧配置会填补缺少有效密钥的共享记录，打开的考试页会接收后续设置变更。
+- 考试页入口、答题控件与倒计时已在 Edge 中只读观察。脚本的逐题保存和模型跨标签同步已通过本地模拟，使用练习卷的实机保存仍待验证。
 
 ## 功能模式
 

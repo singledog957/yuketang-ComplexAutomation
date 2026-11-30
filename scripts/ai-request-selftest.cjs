@@ -22,7 +22,10 @@ let saved = {
   maxTokens: 0,
   stream: true,
 };
-const Store = { getAIConf: () => ({ ...saved }) };
+const Store = {
+  getAIConf: () => ({ ...saved }),
+  isAIConfigured: (conf) => conf.key === "test-key",
+};
 let request;
 const GM_xmlhttpRequest = (details) => {
   request = details;

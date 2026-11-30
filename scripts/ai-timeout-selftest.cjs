@@ -19,11 +19,14 @@ function scenario({ stream = true, throwOnStart = false } = {}) {
   const StopGate = { abortInflight: null, isStopped: () => false };
   const context = {
     Config: { aiTimeout: 240000 }, StopGate,
-    Store: { getAIConf: () => ({
-      url: "https://example.test/v1/responses", key: "test-key", model: "test-model",
-      apiFormat: "openai-responses", authMethod: "bearer", stream,
-      thinkingEnabled: false,
-    }) },
+    Store: {
+      getAIConf: () => ({
+        url: "https://example.test/v1/responses", key: "test-key", model: "test-model",
+        apiFormat: "openai-responses", authMethod: "bearer", stream,
+        thinkingEnabled: false,
+      }),
+      isAIConfigured: (conf) => conf.key === "test-key",
+    },
     panel: { log: (message) => logs.push(message) },
     Date: { now: () => now },
     setTimeout: (callback, delay) => {
